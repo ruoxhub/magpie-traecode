@@ -11,11 +11,26 @@ provider，各为一个站点：
 站点由 provider id 决定，**不由 base_url 或凭证 domain 猜测**：猜错就是请求打到另一个
 区域、上游回 401，而错误来自上游，几乎无法定位。
 
-## 这个包的核心：对齐 llm-api 的 trae 渠道
+## 0.1.2
+
+四块从上一版插件的真账号实测里搬过来的能力（旧路径全部保留为回落，默认行为不变）：
+
+| 修了什么 | 之前 | 现在 |
+|---|---|---|
+| **签到吃了 9074** | 续期只走 `/cloudide/…`，换出的 JWT 不带设备，claim 每次 9074 | 先走设备绑定续期（P-256 签的 `DeviceProof`）；本机 Trae CN 客户端登录同账号时用它的 `device_id` |
+| **模型列表偏窄** | 只问 `chat_v3` 一张表 | 聚合 5 张 function 表，按「`__dev` → 不串台 → 多数表一致 → 声明档位」选表；`4001`/`4023` 换表重试 |
+| **工具调用变成一段文本** | 只认结构化 `tool_calls` | GLM 模板 / DSML / `<tool_call>` / Anthropic·Qwen 标签 / OpenAI 线格式都读成结构化调用 |
+| **企业席位用不了** | 不识别企业账号 | console 路由（`4245` 回落消费网关并记住）、席位池额度（钱）、企业内置模型 |
+
+详见下文「续期分两条路」「模型表」「签到与积分」，以及「已知边界」里各自没验证到的地方。
+
+## 这个包的核心：llm-api 的协议面 + 上一版插件的实测细节
 
 上一版插件（`@magpie-community/opencode-trae-auth`）是从两个开源中转项目反推出来的，
-没有请求体加密。本包换成以仓库内 **LLM-API 的 `internal/relay/channel/trae`** 为唯一
-设计图纸 —— 那是被生产跑过的一版实现。逐段对应关系：
+没有请求体加密。本包以仓库内 **LLM-API 的 `internal/relay/channel/trae`** 作为协议面的
+设计图纸 —— 那是被生产跑过的一版实现；但它没覆盖的东西（设备绑定续期、多 function
+聚合、文本形态工具调用、企业版 console）从上一版插件的真账号实测里搬。两块各管一层：
+llm-api 管「字节长什么样」，上一版插件管「真账号上哪些做法真的通」。逐段对应关系：
 
 | 本包 | llm-api 中的来源 | 做什么 |
 |---|---|---|
@@ -26,6 +41,9 @@ provider，各为一个站点：
 | `lib/oauth.mjs` | `oauth.go`、`oauth_refresh.go` | 授权页参数、`ExchangeToken`、`GetUserInfo`、凭证 JSON 解析 |
 | `lib/models.mjs` | `fetch_models.go` | `batch_get_detail_param` → 模型清单（过滤规则逐条一致） |
 | `lib/account.mjs` | `credit.go` | 设备指纹派生、签到（含 9095 换设备重试）、积分包用量 |
+| `lib/device.mjs` | 上一版插件实测 | 设备绑定换令牌（DeviceProof）、复用本机 Trae CN 客户端的设备号 |
+| `lib/enterprise.mjs` | 上一版插件实测 | 企业（SaaS）账号：console 路由、席位额度、企业内置模型 |
+| `lib/tooltext.mjs` | 上一版插件实测 | 模型写成文本的工具调用（GLM / DSML / `<tool_call>`）读成结构化调用 |
 | `lib/plugin.mjs` | `adaptor.go` | 装配：config / provider.models / auth.loader / usage / checkin / methods |
 | `lib/sites.mjs` | `constants.go` | 站点表、端点常量、错误码表 |
 | `lib/errors.mjs` | 上一版插件实测（llm-api 只认 1005） | 登录失效 / 额度 / 其它的错误分类 |
@@ -44,6 +62,10 @@ provider，各为一个站点：
 | 缓存双口径 + `magpie_cache_unknown` | 缓存计数用 Anthropic 名字发一份，magpie 才不把「没说缓存」读成 0% 命中 |
 | 档位名对应表（`low↔light`、`xhigh↔extra_high`） | 两张名字表不同，发错上游直接拒 |
 | 积分包 `-1` = 无上限、到期日 ISO 写法、`resetsAt` / `runsOut` | 不然无上限账号卡片空白、快过期的额度看不到 |
+| 设备绑定换令牌（`DeviceProof`）+ 本机客户端设备号 | 走 `/cloudide/…` 换出来的 JWT 不带设备，签到 claim 每次 9074；本机客户端登录同账号时用它自己的 device_id 才过 |
+| 多 function 聚合 + 4001/4023 回退 | `solo_agent` 有 `chat_v3` 没有的模型；某张表拒这个模型时换一张重试，而不是把 4001 扔给客户端 |
+| 文本形态的工具调用解析 | GLM / DeepSeek / Kimi 会把调用写进正文，不读出来客户端只会看到一段文本 |
+| 企业（SaaS）账号的 console 路由与席位额度 | 企业账号的额度在 console 上按钱计，不在消费积分页；console 拒对话（4245）要换网关并记住 |
 
 ## 登录
 
@@ -63,6 +85,18 @@ access 临近过期（60 秒内）时请求前自动换一次，refresh token �
 `refreshLead` 让 magpie 在到期前 5 分钟主动续期。签到与积分这两种「账号域」调用碰上
 上游 401 时，会先强制换一次令牌再重试（对齐 llm-api 的 `RefreshKey`：它不看到期时间，
 只看上游认不认）。
+
+### 续期分两条路，先试设备绑定那条
+
+`/cloudide/…/ExchangeToken` 换出来的 JWT **不带设备**，拿它去 claim 签到，Trae CN 每次
+都回 9074（「当前参与用户太多」，实测与并发无关）。所以续期先试
+`/trae/api/v3/oauth/ExchangeToken`：带设备 P-256 公钥，并用私钥签一份 `DeviceProof`
+（方法/路径/客户端/refresh/时间戳/nonce 各占一行），换出来的 JWT 绑在设备上。
+
+- refresh token 不会被花掉，所以这条失败时回落到 `/cloudide/…` 是免费的升级，不是
+  多一次风险。
+- 设备密钥对在第一次续期时生成，随账号保存，之后每次续期都用同一把。
+- 候选客户端身份表在 `lib/sites.mjs` 的 `deviceExchange.as`（先 TRAE SOLO CN，再 Trae CN 的 IDE）。
 
 导入时如果凭证里带 `domain` 且不是本站点的区，会当场拒绝——两地是同一套令牌但不同区域
 的域，混用只会得到上游 401。
@@ -97,14 +131,35 @@ access 临近过期（60 秒内）时请求前自动换一次，refresh token �
   该模型的档位时，翻完不在里面的就不发（Trae 对没有的档位是直接拒的）。
 - **HTTP 200 也可能是错误**：上游有回 200 + JSON 错误体的形态。按 content-type 拦下来
   当错误处理，否则会被当成空流。
+- **function 回退**：同一个模型可能只被某一张表服务（`solo_agent` 有 `chat_v3` 没有的
+  模型），也可能被多张表列出但某张此刻拒它。被拒（`4001` / `4023` / `1005`）时换下一张
+  重试，成功的那张记住，下一次直接用它。额度类错误不重试。
+- **企业账号走 console**：企业（SaaS）账号的对话打它租户的 console（计费计在席位池
+  上）；console 回 `4245`（这个席位不在 console 上对话）就换消费网关重试一次，并把
+  `consoleChat: false` 跟账号一起存下来，之后直接从网关走。
+- **文本形态的工具调用**：模型把调用写成文本时也读成结构化 `tool_calls`（GLM 模板 /
+  DeepSeek 的 DSML / `<tool_call>` 块 / Anthropic·Qwen 标签 / OpenAI 线格式）。只在
+  请求声明了工具时解析；代码块里的标签是散文；一个读不出来的块（流被截断）让这一轮
+  以错误结束，而不是把半个调用当正文发出去。
 
 ## 模型表
 
-`provider.models` 从账号自己的 `batch_get_detail_param` 拉（5 分钟缓存），只问
-`chat_v3` 一张表 —— 广告出去的模型必须就是对话会用的那条通道，否则「列表里有、一点
-就 4001」。过滤规则与 Go 侧一致：`config_switch=false`、`is_invisible_to_user=true`、
-非对话类 `usage`、`custom_model_` 前缀、重名一律剔除。拉不到时回落到 `lib/sites.mjs`
-的静态清单（CN 15 个、Global 5 个），不会把整个列表搞没。
+`provider.models` 从账号自己的 `batch_get_detail_param` 拉（5 分钟缓存），**一次问全部
+function**（`chat_v3` / `solo_work_lite` / `solo_agent` / `solo_agent_lite` / `solo_coder`）——
+只问 `chat_v3` 会漏掉 SOLO 各模式独有的模型（`solo_agent` 列出 79 个，
+`deepseek-v4.1-flash` 先出现在它那里）；只问一张表则会出现「列表里有、一点就 4001」。
+
+同一个模型被多张表列出时，选哪张不是随机的（Trae 按服务它的那张表计费与计用量）：
+
+1. 条目里点名了 `__dev` 模型的优先（那是 Trae 真正服务它的通道）；
+2. 名字没串台的优先（同一张表里另一个模型也叫这个名字，说明这张表把 A 的展示名给了 B）；
+3. 名字跟「多数表一致的那个」相同的优先；
+4. 以上都平手时，声明了档位的优先。
+
+过滤规则与 Go 侧一致：`config_switch=false`、`is_invisible_to_user=true`、非对话类
+`usage`、`custom_model_` 前缀、重名一律剔除。企业内置模型（`config_source` 2）例外：
+它们由 Trae 用租户的 provider 提供，席位能直接选，所以放行（管理员关掉的仍然剔除）。
+拉不到时回落到 `lib/sites.mjs` 的静态清单（CN 15 个、Global 5 个），不会把整个列表搞没。
 
 这个端点不给上下文上限，所以不编：`limit` 是 0（未知）。思考能力与档位都从条目的
 `reasoning_effort_config` 读（声明了才报）：对外报客户端认的那套名字
@@ -127,38 +182,68 @@ HTTP 403 只在文案像「未登录」/「额度」时才改写，避免把权�
 ## 签到与积分
 
 `trae-cn` 有每日签到钩子（`trae-global` 不给 —— 它的签到端点没有实测依据，不给这个
-钩子界面上就不会出现签到入口）。设备指纹是确定性的：同一个 uid 每次派生同一套
-`device_id` / `market_user_id` / `session_id`；遇到 9095（当前设备今日已签到）或频控
-才换一套新设备重试，最多两次。
+钩子界面上就不会出现签到入口）。
+
+设备号的选择顺序（`lib/account.mjs` 的 `ugProfileFor`）：
+
+1. **本机 Trae CN 客户端登录了同一个账号** → 用它自己的 `device_id`（+ 它报的系统）。
+   实测：同一账号、同一令牌、同一秒，客户端自己的 claim 过了，插件编的设备号回 9074
+   （magpie#808、#1920）。
+2. 账号自己的设备号本来就是 15 位数字 → 用它。
+3. 其余 → 从 uid 派生的 15 位数字（确定性，同一个 uid 永远同一套）。
+
+本机客户端的 `storage.json` **只读**：只取 `device_id` 与它登录的 uid，不写、不带走、
+不用它的令牌；别的账号永远拿不到它的设备号。遇到 9095（当前设备今日已签到）或频控才
+换一套新设备重试，最多两次。
 
 签到这个口子**只收 15 位纯数字设备号**（上一版插件实测：16 位与登录时那个 32 位 hex
-被 9074 拒，同一秒换 15 位就过）。所以账号的对话设备号只有在本来就是 15 位数字时才用，
-其余一律用从 uid 派生的那个 —— 稳定、不轮换。
+被 9074 拒，同一秒换 15 位就过）。
 
 积分卡按 `ide_user_ent_usage` 的积分包聚合：只算未过期且还有剩余的包，给出
 `已用 / 总量` 与百分比；`credits_limit` 为 `-1` 是「无上限」；到期日可能是秒、毫秒或
 ISO 字符串，都认；卡片还会给出 `resetsAt`（最近一个到期日）与 `runsOut`（届时作废的
 额度），因为积分包是逐包到期作废的。
 
+### 企业（SaaS）账号的额度是钱，不是积分
+
+企业账号的额度在它租户的 console 上：席位池（`seat_pool_currency_quota`，单位是元/
+美元）是上限，模型自己的花费（每个模型的 `total_cost_currency` 求和）是已用，重置日
+取自 console 的 `ResetTime`。
+
+- 只算账号自己那个席位：console 对管理员会回租户下所有席位，全加起来就是把整个租户的
+  花费显示在一个人卡片上；分不清（多个席位又没有 id 可挑）时报错，不猜。
+- 消费级积分页对这类账号也应答，但实测真调用并不动它（两次调用把 console 的花费推了
+  ￥0.0002，积分停在 4.4 / 4700），所以只当旁列（`aside: true`），不能当路由依据。
+
 ## 已知边界
 
 - **Global 的对话域与积分域不是 llm-api 覆盖的**：`coresg-normal.trae.ai` 与
   `api-sg-central.trae.ai` 取自上一版插件的实测表，属未验证项；换区域（US）就是换
   `lib/sites.mjs` 里那两个常量。
-- **企业版（SaaS / SSO）账号不单独识别**：llm-api 的 trae 渠道也只有固定常量，不读
-  授权页回传的租户 host。企业席位若要求打到自己租户的 console，这里会落在中国区的
-  对话域上；上一版插件对这一路径有专门分支，本包没有。
+- **企业版（SaaS / SSO）账号按 console 路由，但没在真账号上跑过**：判据是授权页回传的
+  租户 host（`console.enterprise.trae.cn`）—— 它既服务这个账号的模型，也持有它的用量。
+  额度读席位池（钱），消费积分只旁列（实测真调用不动它）；console 拒对话（4245）的
+  席位会换到消费网关，并把 `consoleChat: false` 跟账号一起存下来。企业内置模型
+  （`config_source` 2）也会报进请求体（`config_source` / `is_custom_model` /
+  `model_name` / `provider`）。手边没有企业账号可实测，这一整条路径是按上一版插件的
+  真账号结论移植的；Global 的 console 更没底：它对别区令牌回「请先登录」与对没有
+  令牌时一模一样，所以它的 401 只当读失败，不当登录失效。
 - **站点域名写死**：llm-api 的渠道允许配 BaseURL（企业 / 自定义部署用得上），插件这边
   没有对应开关 —— 要改就是改 `lib/sites.mjs`。同理，凭证里那个 `apiHost` 也**不采用**：
   它是账号登录时写进去的网关，实测同一个账号上它时通时不通（一次 `fetch failed`，几分钟后
   又正常），而站点常量稳定应答。用一个可能陈旧的域名去换掉已验证的网关，只会把能用的
   账号弄挂。
-- **不多 function 回退**：上一版插件在 `4001` / `4023` 时会把同一个请求换到别的
-  `function`（`solo_agent` 等）重试；本包只用 `chat_v3`（llm-api 的结论：它覆盖面最广，
-  且只广告它的模型，所以正常路径不会遇到这个问题）。
-- **不做工具调用的文本修复**：有的模型会把工具调用写成文本（`<tool_call>` / DSML /
-  GLM 模板）。上一版插件有上千行解析与修复，本包依赖 `llm_utils_chat` 的结构化
-  `tool_calls`；真遇到时客户端会看到一段文本而不是一次调用。
+- **function 回退只试「有依据的」几张**：模型表说这个模型走哪张、上次真服务过它的
+  哪张、站点自己的顺序（`chat_v3` 先，其余 SOLO 各模式）。`4001` / `4023` / `1005`
+  会换下一张重试；额度类错误（4008 / 4011）不重试 —— 它跟通道无关，重试只会再花
+  一次钱。
+- **文本形态的工具调用只在声明了工具时解析**：`<tool_call>` / GLM 模板 / DSML /
+  Anthropic 标签 / OpenAI 线格式 / 裸对象都读；代码块与行内代码里的标签是散文，
+  不算调用。一个读不出来的块（流被截断）会让这一轮以错误结束，而不是把半个调用当
+  正文发出去。
+- **本机客户端设备号只读、只给同一个账号**：本机 Trae CN 客户端登录了同一个 uid 时，
+  签到用它自己的 `device_id`（实测这个才不被 9074 拒）；只取这一个 id，客户端的令牌
+  读过就算了，不写、不带走、不用。别的账号永远拿不到它的设备号。
 - **不滤 IDE 自己的进度文案**：上一版插件会丢掉以 `Building prompt:` 开头的正文；本包
   没用 `create_agent_task` 通道，没有这个来源。
 - **积分请求的 `req_source` 取 2**（llm-api 的值）；上一版插件用 0。两个都能返回数据，
@@ -166,7 +251,7 @@ ISO 字符串，都认；卡片还会给出 `resetsAt`（最近一个到期日�
 - **无非流式 usage 的估算兜底**：上游没发 `token_usage` 时，llm-api 会用 tokenizer 估算
   一份 usage，本包宁可不给也不编数字（客户端与 magpie 自己会统计）。
 - **图片模型与非对话模型不暴露**：`batch_get_detail_param` 只用来挑对话模型，图片 /
-  视频生成走别的通道。
+  视频生成走别的通道。企业内置模型（`config_source` 2）算对话模型，会暴露。
 - 上游没有「具名工具调用」语义（见上文 `tool_choice`）。
 - 本包没有 OpenAI Responses / Claude Messages 的入口转换：那是 llm-api 在服务端做的
   一层，插件只在 OpenAI chat completions 这一面服务。
@@ -175,7 +260,7 @@ ISO 字符串，都认；卡片还会给出 `resetsAt`（最近一个到期日�
 
 ```sh
 cd apps/magpie-traecode
-npm test          # node --test test/*.test.mjs，117 个用例，不需要任何网络与账号
+npm test          # node --test test/*.test.mjs，183 个用例，不需要任何网络与账号
 npm run e2e ../../account.json   # 真链路：会花额度，只看结果不要频繁跑
 ```
 
@@ -309,6 +394,9 @@ lib/sse.mjs          SOLO 事件 → OpenAI chunk / 聚合消息
 lib/oauth.mjs        登录、换令牌、凭证解析
 lib/models.mjs       模型表
 lib/account.mjs      设备指纹、签到、积分
+lib/device.mjs       设备绑定续期（DeviceProof）、本机客户端设备号
+lib/enterprise.mjs   企业（SaaS）账号：console 路由、席位额度
+lib/tooltext.mjs     文本形态的工具调用解析（GLM / DSML / <tool_call>）
 lib/plugin.mjs       插件装配
 scripts/e2e-live.mjs 真账号 e2e（模型表 / 对话 / 工具 / 签到 / 积分）
 ```

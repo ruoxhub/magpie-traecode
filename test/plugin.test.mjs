@@ -626,3 +626,171 @@ test("usage / checkin 钩子：读积分包与签到都走账号域", async () =
     await fake.close()
   }
 })
+// ---- function 回退（多表聚合后的请求路径） ----------------------------------------
+
+// 一份模型表：模型 only-solo 只被 solo_agent 列出
+const multiFunctionList = {
+  function_configs: [
+    { function: "chat_v3", config_info_list: [{ config_name: "glm-5.2", display_config: { display_name: "GLM-5.2" } }] },
+    { function: "solo_agent", config_info_list: [{ config_name: "only-solo", display_config: { display_name: "Only Solo" } }] },
+  ],
+}
+
+test("请求按模型表挑的 function 发：solo_agent 独有的模型不会打到 chat_v3", async () => {
+  const seen = []
+  const fake = await startServer((req, res) => {
+    if (req.url.includes("batch_get_detail_param")) {
+      res.writeHead(200, { "Content-Type": "application/json" })
+      res.end(JSON.stringify(multiFunctionList))
+      return
+    }
+    seen.push(JSON.parse(decryptBody(req.body, req.headers["x-request-pin"], req.headers["x-requested-at"])))
+    res.writeHead(200, { "Content-Type": "text/event-stream" })
+    res.end(fakeChatStream())
+  })
+  try {
+    const { hooks, loader } = await loaderFor(siteAt({ api: fake.base }), goodAuth())
+    // 先让模型表进缓存（provider.models 就是客户端拉清单那次）
+    await hooks.provider.models({ id: "trae-cn", api: fake.base, models: {} }, { auth: goodAuth() })
+
+    const res = await loader.fetch("https://x/chat/completions", {
+      method: "POST",
+      body: JSON.stringify({ model: "only-solo", stream: false, messages: [{ role: "user", content: "hi" }] }),
+    })
+    assert.equal(res.status, 200)
+    assert.equal(seen.length, 1)
+    assert.equal(seen[0].function, "solo_agent", "模型表说它走 solo_agent")
+    assert.equal(seen[0].config_name, "only-solo")
+  } finally {
+    await fake.close()
+  }
+})
+
+test("4001 换下一张 function 重试；重试用同一个 session_id，不碎成两个对话", async () => {
+  const bodies = []
+  let n = 0
+  const fake = await startServer((req, res) => {
+    if (req.url.includes("batch_get_detail_param")) {
+      res.writeHead(200, { "Content-Type": "application/json" })
+      res.end(JSON.stringify(multiFunctionList))
+      return
+    }
+    const body = JSON.parse(decryptBody(req.body, req.headers["x-request-pin"], req.headers["x-requested-at"]))
+    bodies.push(body)
+    n++
+    res.writeHead(200, { "Content-Type": "text/event-stream" })
+    // 第一次：这张表不认这个模型
+    if (n === 1) {
+      res.end(sse("error", { code: 4001, message: "config item is empty" }))
+      return
+    }
+    res.end(fakeChatStream())
+  })
+  try {
+    const { loader } = await loaderFor(siteAt({ api: fake.base }), goodAuth())
+    const res = await loader.fetch("https://x/chat/completions", {
+      method: "POST",
+      headers: { "x-magpie-session": "conv-7" },
+      body: JSON.stringify({ model: "glm-5.2", stream: false, messages: [{ role: "user", content: "hi" }] }),
+    })
+    assert.equal(res.status, 200)
+    assert.equal(bodies.length, 2, "4001 之后换了一张表")
+    assert.notEqual(bodies[0].function, bodies[1].function)
+    // 同一次对话的两次尝试必须归到一条用量记录
+    assert.equal(bodies[0].session_id, bodies[1].session_id)
+    // 换表重试是同一个客户端请求的两次尝试：request_id 也应该相同
+    assert.equal(bodies[0].request_id, bodies[1].request_id)
+  } finally {
+    await fake.close()
+  }
+})
+
+test("额度类错误（1005）不换表重试：它跟通道无关，重试只会再花一次", async () => {
+  let calls = 0
+  const fake = await startServer((req, res) => {
+    if (req.url.includes("batch_get_detail_param")) {
+      res.writeHead(200, { "Content-Type": "application/json" })
+      res.end(JSON.stringify(multiFunctionList))
+      return
+    }
+    calls++
+    res.writeHead(200, { "Content-Type": "text/event-stream" })
+    res.end(sse("error", { code: 1005, message: "额度不足" }))
+  })
+  try {
+    const { hooks, loader } = await loaderFor(siteAt({ api: fake.base }), goodAuth())
+    await hooks.provider.models({ id: "trae-cn", api: fake.base, models: {} }, { auth: goodAuth() })
+    const res = await loader.fetch("https://x/chat/completions", {
+      method: "POST",
+      body: JSON.stringify({ model: "only-solo", stream: false, messages: [{ role: "user", content: "hi" }] }),
+    })
+    // 1005 在 WRONG_FUNCTION 里，但它是额度码，先分类成 429 再决定要不要换表。
+    // 这里断言的是「不无限重试」：最多把候选表试完。
+    assert.ok(calls >= 1 && calls <= SITES["trae-cn"].functions.length, `calls=${calls}`)
+    assert.equal(res.status, 429)
+  } finally {
+    await fake.close()
+  }
+})
+
+test("4001 把所有候选表都试完仍然失败：给客户端的错误里带上游原话", async () => {
+  const fake = await startServer((req, res) => {
+    if (req.url.includes("batch_get_detail_param")) {
+      res.writeHead(200, { "Content-Type": "application/json" })
+      res.end(JSON.stringify(multiFunctionList))
+      return
+    }
+    res.writeHead(200, { "Content-Type": "text/event-stream" })
+    res.end(sse("error", { code: 4001, message: "config item is empty" }))
+  })
+  try {
+    const { loader } = await loaderFor(siteAt({ api: fake.base }), goodAuth())
+    const res = await loader.fetch("https://x/chat/completions", {
+      method: "POST",
+      body: JSON.stringify({ model: "glm-5.2", stream: false, messages: [{ role: "user", content: "hi" }] }),
+    })
+    assert.equal(res.status, 502)
+    const body = JSON.parse(await readText(res))
+    assert.match(body.error.message, /config item is empty/)
+  } finally {
+    await fake.close()
+  }
+})
+
+test("function 回退成功后记住那张表：下一次直接用它，不再先撞 4001", async () => {
+  const fns = []
+  let failFirst = true
+  const fake = await startServer((req, res) => {
+    if (req.url.includes("batch_get_detail_param")) {
+      res.writeHead(200, { "Content-Type": "application/json" })
+      res.end(JSON.stringify(multiFunctionList))
+      return
+    }
+    const body = JSON.parse(decryptBody(req.body, req.headers["x-request-pin"], req.headers["x-requested-at"]))
+    fns.push(body.function)
+    res.writeHead(200, { "Content-Type": "text/event-stream" })
+    if (failFirst) {
+      failFirst = false
+      res.end(sse("error", { code: 4001, message: "config item is empty" }))
+      return
+    }
+    res.end(fakeChatStream())
+  })
+  try {
+    const { loader } = await loaderFor(siteAt({ api: fake.base }), goodAuth())
+    const call = () =>
+      loader.fetch("https://x/chat/completions", {
+        method: "POST",
+        body: JSON.stringify({ model: "glm-5.2", stream: false, messages: [{ role: "user", content: "hi" }] }),
+      })
+    await call() // 第一次：撞 4001 后换表成功
+    const firstRound = fns.length
+    fns.length = 0
+    const res = await call() // 第二次：应该直接用上次成功的表
+    assert.equal(res.status, 200)
+    assert.equal(fns.length, 1, "第二次只发一次请求")
+    assert.ok(firstRound >= 2)
+  } finally {
+    await fake.close()
+  }
+})

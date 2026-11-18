@@ -1,7 +1,7 @@
 import test from "node:test"
 import assert from "node:assert/strict"
 
-import { fetchModels, modelsFrom, modelsOf, staticModels } from "../lib/models.mjs"
+import { aggregateModels, fetchModels, isChatModel, modelsFrom, modelsOf, staticModels } from "../lib/models.mjs"
 import { SITES } from "../lib/sites.mjs"
 import { startServer } from "./fake.mjs"
 
@@ -33,10 +33,75 @@ const live = {
 }
 
 test("modelsOf 按 Go 侧规则过滤：关掉的 / 不可见的 / 非对话 / custom_model_ 前缀 / 重名", () => {
+  // 聚合后的清单：chat_v3 自己的条目 + 其它 function 独有的条目（solo-only）
   assert.deepEqual(
     modelsOf(live).map((m) => m.id),
+    ["glm-5.2", "kimi-k3", "my-tuned", "solo-only"],
+  )
+})
+
+test("modelsOf 保留给单表调用方：只给一张 function 表时就是那一张", () => {
+  const one = { function_configs: [live.function_configs[0]] }
+  assert.deepEqual(
+    modelsOf(one).map((m) => m.id),
     ["glm-5.2", "kimi-k3", "my-tuned"],
   )
+})
+
+test("aggregateModels：每个模型带「走哪张表」，一张表独有的模型不会丢", () => {
+  const list = modelsOf(live)
+  assert.equal(list.find((m) => m.id === "solo-only").fn, "solo_agent")
+  assert.equal(list.find((m) => m.id === "glm-5.2").fn, "chat_v3")
+})
+
+test("aggregateModels：同名模型被多张表列出时，选点名了 __dev 模型的那张", () => {
+  const lists = {
+    chat_v3: [{ config_name: "shared", display_config: { display_name: "Shared" } }],
+    solo_agent: [{ config_name: "shared", display_config: { display_name: "Shared" }, model_detail_list: [{ model_name: "shared__dev", max_tokens: 1000 }] }],
+  }
+  const list = aggregateModels(lists)
+  assert.equal(list.length, 1)
+  assert.equal(list[0].fn, "solo_agent")
+})
+
+test("aggregateModels：名字串台的那张表让位（chat_v3 曾把 flash 叫成另一个模型的名字）", () => {
+  const lists = {
+    // chat_v3 把 A 叫成了 B 的展示名
+    chat_v3: [
+      { config_name: "A", display_config: { display_name: "B 正式版" } },
+      { config_name: "B", display_config: { display_name: "B 正式版" } },
+    ],
+    // 另一张表里 A 就是 A，B 就是 B
+    solo_agent: [
+      { config_name: "A", display_config: { display_name: "A" } },
+      { config_name: "B", display_config: { display_name: "B" } },
+    ],
+  }
+  const list = aggregateModels(lists)
+  assert.equal(list.find((m) => m.id === "A").fn, "solo_agent")
+  assert.equal(list.find((m) => m.id === "A").name, "A")
+  // B 在 chat_v3 里也与 A 撞名（同一张表两个模型同名），同样让位给不串台的那张
+  assert.equal(list.find((m) => m.id === "B").fn, "solo_agent")
+})
+
+test("aggregateModels：名字与多数表一致的那张优先（不是串台那张）", () => {
+  const lists = {
+    chat_v3: [{ config_name: "A", display_config: { display_name: "A 正式版" } }],
+    solo_agent: [{ config_name: "A", display_config: { display_name: "A" } }],
+    solo_coder: [{ config_name: "A", display_config: { display_name: "A" } }],
+  }
+  const list = aggregateModels(lists)
+  assert.equal(list[0].fn, "solo_agent", "两张表叫 A、一张叫 A 正式版：选多数那张")
+  assert.equal(list[0].name, "A")
+})
+
+test("isChatModel：企业内置模型（config_source 2）放行，但管理员关掉的不行", () => {
+  assert.equal(isChatModel({ config_name: "ent-model", config_source: 2 }), true)
+  assert.equal(isChatModel({ config_name: "ent-off", config_source: 2, status: false }), false)
+  // 个人自建模型的内部名照旧剔除
+  assert.equal(isChatModel({ config_name: "custom_model_1" }), false)
+  // hidesInvisible 的站点才看 is_invisible_to_user
+  assert.equal(isChatModel({ config_name: "auto", is_invisible_to_user: true }, { hidesInvisible: true }), false)
 })
 
 test("modelsOf 读展示名，读不到就回落 config_name", () => {
@@ -131,7 +196,7 @@ test("档位：上游声明了就报客户端的名字，同时记住 Trae 的�
   assert.deepEqual(list[2].efforts, [])
 })
 
-test("fetchModels 打到 batch_get_detail_param，只问 chat_v3 一张表", async () => {
+test("fetchModels 打到 batch_get_detail_param，一次问全部 function", async () => {
   const fake = await startServer((_req, res) => {
     res.writeHead(200, { "Content-Type": "application/json" })
     res.end(JSON.stringify(live))
@@ -139,7 +204,7 @@ test("fetchModels 打到 batch_get_detail_param，只问 chat_v3 一张表", asy
   try {
     const site = { ...SITES["trae-cn"], hosts: { ...SITES["trae-cn"].hosts, api: fake.base } }
     const list = await fetchModels(site, { access: "tok", uid: "42", machineId: "m", deviceId: "d" })
-    assert.deepEqual(list.map((m) => m.id), ["glm-5.2", "kimi-k3", "my-tuned"])
+    assert.deepEqual(list.map((m) => m.id), ["glm-5.2", "kimi-k3", "my-tuned", "solo-only"])
 
     const req = fake.seen[0]
     assert.equal(req.url, "/api/ide/v1/batch_get_detail_param")
@@ -151,7 +216,9 @@ test("fetchModels 打到 batch_get_detail_param，只问 chat_v3 一张表", asy
     assert.equal(req.headers["x-device-id"], "d")
     assert.equal(req.headers["x-machine-id"], "m")
     const body = JSON.parse(req.body)
-    assert.deepEqual(body.functions, ["chat_v3"])
+    // SOLO 的表里有 chat_v3 没有的模型，所以一次问全（chat_v3 仍在首位）
+    assert.deepEqual(body.functions, SITES["trae-cn"].functions)
+    assert.equal(body.functions[0], "chat_v3")
     assert.equal(body.show_custom_model, true)
   } finally {
     await fake.close()
