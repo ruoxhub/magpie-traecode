@@ -184,7 +184,7 @@ test("usageOf 优先用上游的 usage_summary（真机的官方口径）", () =
       { entitlement_base_info: { quota: { enable_solo_agent: true } }, usage: {} },
       { expire_time: 1796054399, entitlement_base_info: { quota: { credits_limit: 3500 } }, usage: { credits_amount: 130.39 } },
     ],
-  })
+  }, Date.UTC(2026, 10, 18))
   assert.equal(out.plan, "Credits")
   assert.equal(out.windows[0].limit, 3500)
   assert.equal(out.windows[0].amount, 130.39)

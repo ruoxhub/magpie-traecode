@@ -117,7 +117,7 @@ test("startSignIn：授权地址带齐 IDE 的参数，回调落在本机临时�
   assert.equal(q.get("client_id"), "en1oxy7wnw8j9n")
   assert.equal(q.get("auth_from"), "solo")
   assert.equal(q.get("login_channel"), "native_ide")
-  assert.equal(q.get("x_app_version"), "3.4.17")
+  assert.equal(q.get("x_app_version"), "3.4.38")
   assert.match(q.get("machine_id"), /^[0-9a-f]{32}$/)
   assert.match(q.get("device_id"), /^[0-9a-f]{32}$/)
   const callback = new URL(q.get("auth_callback_url"))

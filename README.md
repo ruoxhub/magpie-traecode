@@ -11,6 +11,16 @@ provider，各为一个站点：
 站点由 provider id 决定，**不由 base_url 或凭证 domain 猜测**：猜错就是请求打到另一个
 区域、上游回 401，而错误来自上游，几乎无法定位。
 
+## 0.1.3
+
+对齐上一版 Trae 插件的模型表与消息处理细节：
+
+- 模型表增加 `builder_v3` / `builder` 两张 IDE function 表，共 7 张；`batch_get_detail_param` 返回空表或失败时逐张回落 `get_detail_param`。
+- 模型最高档只声明 `extra_high` 时对外补报 `max`，发请求时按 `extra_high` 发。
+- 历史消息按 Trae 规则归一化：没有 tools 时把历史调用写成 `<tool_call>` 文本、孤立/空的 tool 结果补占位或降级、非视觉模型图片转文字占位、连续同角色消息合并。
+- Kimi/Moonshot 模型的工具参数按 Moonshot JSON Schema 方言改写（`enum`/`const` 补 `type`、处理 `$ref`/`anyOf` 并列 `type`）。
+- 修复 Windows 上 `clientStoragePaths` 的路径拼接与一个跨时间失效的积分测试。
+
 ## 0.1.2
 
 四块从上一版插件的真账号实测里搬过来的能力（旧路径全部保留为回落，默认行为不变）：
@@ -18,7 +28,7 @@ provider，各为一个站点：
 | 修了什么 | 之前 | 现在 |
 |---|---|---|
 | **签到吃了 9074** | 续期只走 `/cloudide/…`，换出的 JWT 不带设备，claim 每次 9074 | 先走设备绑定续期（P-256 签的 `DeviceProof`）；本机 Trae CN 客户端登录同账号时用它的 `device_id` |
-| **模型列表偏窄** | 只问 `chat_v3` 一张表 | 聚合 5 张 function 表，按「`__dev` → 不串台 → 多数表一致 → 声明档位」选表；`4001`/`4023` 换表重试 |
+| **模型列表偏窄** | 只问 `chat_v3` 一张表 | 聚合 7 张 function 表，按「`__dev` → 不串台 → 多数表一致 → 声明档位」选表；`batch` 为空或失败时逐张 `get_detail_param`；`4001`/`4023` 换表重试 |
 | **工具调用变成一段文本** | 只认结构化 `tool_calls` | GLM 模板 / DSML / `<tool_call>` / Anthropic·Qwen 标签 / OpenAI 线格式都读成结构化调用 |
 | **企业席位用不了** | 不识别企业账号 | console 路由（`4245` 回落消费网关并记住）、席位池额度（钱）、企业内置模型 |
 
@@ -39,7 +49,8 @@ llm-api 管「字节长什么样」，上一版插件管「真账号上哪些做
 | `lib/payload.mjs` | `payload.go` | OpenAI 请求 → `llm_utils_chat` 信封的四条硬规矩 |
 | `lib/sse.mjs` | `solosse.go` | SOLO 事件（`thought` / `output` / `token_usage` / `done` / `error`）→ OpenAI chunk |
 | `lib/oauth.mjs` | `oauth.go`、`oauth_refresh.go` | 授权页参数、`ExchangeToken`、`GetUserInfo`、凭证 JSON 解析 |
-| `lib/models.mjs` | `fetch_models.go` | `batch_get_detail_param` → 模型清单（过滤规则逐条一致） |
+| `lib/models.mjs` | `fetch_models.go` | `batch_get_detail_param`（空表时逐张 `get_detail_param`）→ 模型清单（过滤规则逐条一致） |
+| `lib/moonshot.mjs` | 上一版插件实测 | Kimi/Moonshot 工具参数 schema 方言改写 |
 | `lib/account.mjs` | `credit.go` | 设备指纹派生、签到（含 9095 换设备重试）、积分包用量 |
 | `lib/device.mjs` | 上一版插件实测 | 设备绑定换令牌（DeviceProof）、复用本机 Trae CN 客户端的设备号 |
 | `lib/enterprise.mjs` | 上一版插件实测 | 企业（SaaS）账号：console 路由、席位额度、企业内置模型 |
@@ -63,7 +74,9 @@ llm-api 管「字节长什么样」，上一版插件管「真账号上哪些做
 | 档位名对应表（`low↔light`、`xhigh↔extra_high`） | 两张名字表不同，发错上游直接拒 |
 | 积分包 `-1` = 无上限、到期日 ISO 写法、`resetsAt` / `runsOut` | 不然无上限账号卡片空白、快过期的额度看不到 |
 | 设备绑定换令牌（`DeviceProof`）+ 本机客户端设备号 | 走 `/cloudide/…` 换出来的 JWT 不带设备，签到 claim 每次 9074；本机客户端登录同账号时用它自己的 device_id 才过 |
-| 多 function 聚合 + 4001/4023 回退 | `solo_agent` 有 `chat_v3` 没有的模型；某张表拒这个模型时换一张重试，而不是把 4001 扔给客户端 |
+| 多 function 聚合 + 逐表回退 | `solo_agent`/`builder` 有 `chat_v3` 没有的模型；`batch` 没给模型时逐张问 `get_detail_param`；某张表拒这个模型时换一张重试，而不是把 4001 扔给客户端 |
+| 历史消息归一与图片降级 | 没有 tools 时历史 `tool_calls` 写成 `<tool_call>` 文本、孤立的 tool 结果降成 user、空 tool 结果补占位、非视觉模型图片写文字占位、连续同角色合并 |
+| Kimi/Moonshot 工具 schema 方言 | `enum`/`const` 缺 `type`、`$ref`/`anyOf` 与 `type` 并列时先改写成 Moonshot 认的形态，否则整条请求被拒 |
 | 文本形态的工具调用解析 | GLM / DeepSeek / Kimi 会把调用写进正文，不读出来客户端只会看到一段文本 |
 | 企业（SaaS）账号的 console 路由与席位额度 | 企业账号的额度在 console 上按钱计，不在消费积分页；console 拒对话（4245）要换网关并记住 |
 
@@ -120,6 +133,13 @@ access 临近过期（60 秒内）时请求前自动换一次，refresh token �
 - **`tool_choice` 是能力降级**：上游只能表达「禁用工具」（不传 `tools`）与「所有工具
   可选」。所以 `none` 会连 `tools` 一起删；`auto` / `required` / 具名调用在上游无差别，
   具名只能靠提示词引导。
+- **历史消息要归一**：没有声明 tools 时，历史 assistant 的 `tool_calls` 写成
+  `<tool_call>{...}</tool_call>` 文本、tool 结果降成 user 文本；孤立的 tool 结果与缺 name 调用
+  一起丢掉；空 tool 结果补占位；非视觉模型把图片换成文字占位；连续的 assistant / user
+  消息合并（tool 结果不合并）。
+- **Kimi/Moonshot 工具参数要改 schema**：模型名带 `kimi` / `moonshot` 时，
+  `enum`/`const` 缺 `type`、`$ref` 与 `type` 并列、`type` 与 `anyOf` 并列的 JSON Schema 先
+  改写成它认的形态再序列化，否则 Trae 回 4027。
 - **上游业务错误走 `event:error`**，不是 HTTP 状态码。不能吞掉，否则客户端只收到一个
   空流。分类见下节「错误分类」。
 - 思维链以 `reasoning_content` 回传，并去重（上游会把同一段连发两次，或把「目前为止
@@ -128,7 +148,8 @@ access 临近过期（60 秒内）时请求前自动换一次，refresh token �
   消息哈希）与每请求一个的 `request_id`。Trae 按 session 归组用量，不带就是每次都算
   一个新对话，一次用户发送（工具结果回传、重试、换 function）在用量明细里会碎成几条。
 - **档位名要翻**：客户端说 `low` / `xhigh`，Trae 要 `light` / `extra_high`。模型表里读到过
-  该模型的档位时，翻完不在里面的就不发（Trae 对没有的档位是直接拒的）。
+  该模型的档位时，翻完不在里面的就不发（Trae 对没有的档位是直接拒的）。最高档只声明
+  `extra_high` 时，对外仍报 `max`，发请求时按 `extra_high` 发。
 - **HTTP 200 也可能是错误**：上游有回 200 + JSON 错误体的形态。按 content-type 拦下来
   当错误处理，否则会被当成空流。
 - **function 回退**：同一个模型可能只被某一张表服务（`solo_agent` 有 `chat_v3` 没有的
@@ -145,9 +166,13 @@ access 临近过期（60 秒内）时请求前自动换一次，refresh token �
 ## 模型表
 
 `provider.models` 从账号自己的 `batch_get_detail_param` 拉（5 分钟缓存），**一次问全部
-function**（`chat_v3` / `solo_work_lite` / `solo_agent` / `solo_agent_lite` / `solo_coder`）——
-只问 `chat_v3` 会漏掉 SOLO 各模式独有的模型（`solo_agent` 列出 79 个，
-`deepseek-v4.1-flash` 先出现在它那里）；只问一张表则会出现「列表里有、一点就 4001」。
+function**（`chat_v3` / `solo_work_lite` / `solo_agent` / `solo_agent_lite` / `solo_coder` /
+`builder_v3` / `builder`）——只问 `chat_v3` 会漏掉 SOLO 各模式与 IDE Builder 独有的模型
+（`solo_agent` 列出 79 个，`deepseek-v4.1-flash` 先出现在它那里）；只问一张表则会出现
+「列表里有、一点就 4001」。`builder_v3` / `builder` 放在最后，同名模型仍由前面的表优先。
+
+`batch` 返回空表或失败时，按 IDE 的路径逐张问 `get_detail_param`（`config_info_list`）；
+只有两个端点都拿不到模型才按读失败处理。
 
 同一个模型被多张表列出时，选哪张不是随机的（Trae 按服务它的那张表计费与计用量）：
 
@@ -163,8 +188,9 @@ function**（`chat_v3` / `solo_work_lite` / `solo_agent` / `solo_agent_lite` / `
 
 这个端点不给上下文上限，所以不编：`limit` 是 0（未知）。思考能力与档位都从条目的
 `reasoning_effort_config` 读（声明了才报）：对外报客户端认的那套名字
-（`low`/`medium`/`high`/`xhigh`/`max`），发请求时再翻回 Trae 的名字（见上节）。条目里
-只有本构建认不出的档位名时，当「没有档位」处理，不报半套。
+（`low`/`medium`/`high`/`xhigh`/`max`），发请求时再翻回 Trae 的名字（见上节）。
+模型表只声明 `extra_high`、没有 `max` 时，对外仍补报 `max`，发请求时翻成 `extra_high`。
+条目里只有本构建认不出的档位名时，当「没有档位」处理，不报半套。
 
 ## 错误分类
 
@@ -269,18 +295,22 @@ npm run e2e ../../account.json   # 真链路：会花额度，只看结果不要
 base64 密文解开，逐字段核对归一化后的 `llm_utils_chat` 载荷 —— 加密链路、请求头、
 SSE 转换、续期回写、签到与积分都在这一层被验证。
 
-## 真实客户端抓包对照（2026-11-18，proxycli + Trae CN.exe）
+## 真实客户端抓包对照（2026-11-18 / 2026-12-19，proxycli + Trae CN.exe）
 
-用 `proxycli` 的进程级透明拦截抓了 Trae CN IDE 自己的流量（170 条），对照结论：
+用 `proxycli` 的进程级透明拦截抓了 Trae CN IDE 自己的流量（170 条），
+2026-12-19 又补抓了一条 Trae CN 3.4.38 的 `llm_utils_chat` 工具请求
+（`function: "utils"` / `usage: "title_generation"`）。该请求体能被本包
+`decryptBody` 解开，响应也能被 `SoloDecoder` + `aggregate` 原样还原
+`{"title":"Hello Greeting","icon":"personal"}`，协议本身没有变化，差异集中在头。对照结论：
 
 ### 对话端点
 
 | 项 | 真客户端 | 本包 |
 |---|---|---|
-| `accept` | `*/*` | `text/event-stream` |
-| 版本头 | `3.4.20` / `20261110` | 版本自动探测（本机 3.4.20）；code 用常量 `20261029` |
-| `referer` | `https://trae-api-cn.mchost.guru/…`（另一个网关） | 与请求同域 |
-| 额外头 | `x-user-region: CN`、`x-harness: 1`、`traceparent`、风险控制 `x-medusa` / `x-helios` | 不发 |
+| `accept` | `*/*` | `*/*`（流式请求已对齐） |
+| 版本头 | 3.4.38 真机为 `3.4.38` / `20261124` | 版本自动探测；兜底常量同步为 `3.4.38` / `20261124` |
+| `referer` | `https://trae-api-cn.mchost.guru/api/agent/v3/llm_utils_chat`（另一个网关） | 一致（CN 站点） |
+| 额外头 | `x-user-region: CN`、`x-harness: 1`、`traceparent`、`x-trae-exec-review-capability: exec_review_v1`、`x-requested-at-ms`、风险控制 `x-medusa` / `x-helios` | 前五项已发；风险控制两项仍不发（原生 TTNet 生成） |
 | 加密 | `x-request-pin` + `x-requested-at`，AES-256-GCM | 一致（用本包的 `decryptBody` 能把真客户端请求体解开） |
 
 实测版本头 / `access_type` / `Accept` / `show_custom_model` 对模型表**没有影响**：四种组合
@@ -309,7 +339,7 @@ SSE 转换、续期回写、签到与积分都在这一层被验证。
 | 1 | `TRAE_IDE_VERSION` / `TRAE_IDE_VERSION_CODE` | 环境变量，可把两者钉住 |
 | 2 | 本机 `product.json` 的 `appVersion` | 只在本机装的区域与站点一致时用（CN 客户端不给 trae.ai 用） |
 | 3 | 更新检查探到的最新版本（仅 CN） | Global 的探测参数组合没实测过，所以不给 Global 探 |
-| 4 | 内置常量 `3.4.17` / `20261029` | llm-api 基线 |
+| 4 | 内置常量 `3.4.38` / `20261124` | 2026-12-19 抓包基线（Trae CN 3.4.38） |
 
 其他开关：`TRAE_IDE_PRODUCT_JSON=/path/product.json` 指定安装位置（指向不存在路径 = 当作
 没装）；`TRAE_IDE_NO_PROBE=1` 关掉联网探测；`TRAE_IDE_VERSION*` 钉住版本时也不再探。

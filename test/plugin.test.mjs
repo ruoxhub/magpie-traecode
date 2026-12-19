@@ -85,8 +85,19 @@ test("对话请求真的被加密：解开后是归一化过的 llm_utils_chat �
     assert.equal(req.url, "/api/agent/v3/llm_utils_chat")
     assert.match(req.headers["x-request-pin"], /^[0-9a-f]{16}$/)
     assert.match(req.headers["x-requested-at"], /^\d{10}$/)
+    assert.match(req.headers["x-requested-at-ms"], /^\d{13}$/)
+    assert.equal(Number(req.headers["x-requested-at"]), Math.floor(Number(req.headers["x-requested-at-ms"]) / 1000))
+    assert.equal(req.headers.accept, "*/*")
+    assert.equal(req.headers["x-user-region"], "CN")
+    assert.equal(req.headers["x-harness"], "1")
+    assert.equal(req.headers["x-trae-exec-review-capability"], "exec_review_v1")
+    assert.match(req.headers.traceparent, /^00-[0-9a-f]{32}-[0-9a-f]{16}-01$/)
+    assert.match(req.headers["x-flow-traceparent"], /^04-[0-9a-f]{32}-[0-9a-f]{16}-01$/)
+    assert.equal(req.headers.traceparent.split("-")[1], req.headers["x-custom-trace-id"])
+    assert.equal(req.headers.traceparent.split("-")[2], req.headers["x-flow-traceparent"].split("-")[2])
+    assert.equal(req.headers.referer, "https://trae-api-cn.mchost.guru/api/agent/v3/llm_utils_chat")
     assert.equal(req.headers.authorization, "Cloud-IDE-JWT tok-1")
-    assert.equal(req.headers["x-ide-version-code"], "20261029")
+    assert.equal(req.headers["x-ide-version-code"], "20261124")
     assert.equal(req.headers["x-device-id"], "device-1")
     assert.equal(req.headers["x-machine-id"], "machine-1")
     assert.ok(!req.body.includes("你好"))
@@ -584,8 +595,10 @@ test("档位名要翻：客户端说 xhigh，上游要 extra_high；上游没的
     assert.equal((await chat("xhigh")).reasoning_effort, "extra_high")
     assert.equal((await chat("low")).reasoning_effort, "light")
     assert.equal((await chat("medium")).reasoning_effort, "medium")
+    // 最高档只声明 extra_high 时，客户端说的 max 按 extra_high 发
+    assert.equal((await chat("max")).reasoning_effort, "extra_high")
     // 模型没声明的档位：不发（上游会拒）
-    assert.equal("reasoning_effort" in (await chat("max")), false)
+    assert.equal("reasoning_effort" in (await chat("minimal")), false)
   } finally {
     await fake.close()
   }

@@ -2,7 +2,7 @@ import test from "node:test"
 import assert from "node:assert/strict"
 
 import { aggregateModels, fetchModels, isChatModel, modelsFrom, modelsOf, staticModels } from "../lib/models.mjs"
-import { SITES } from "../lib/sites.mjs"
+import { FUNCTIONS, SITES } from "../lib/sites.mjs"
 import { startServer } from "./fake.mjs"
 
 // 一份假上游的模型表：按 function 分组，混进要剔除的条目
@@ -210,8 +210,8 @@ test("fetchModels 打到 batch_get_detail_param，一次问全部 function", asy
     assert.equal(req.url, "/api/ide/v1/batch_get_detail_param")
     assert.equal(req.headers.referer, `${fake.base}/api/ide/v1/batch_get_detail_param`)
     // 版本头与模型表绑定：缺一半就会出现「列表里有、一点就 4001」
-    assert.equal(req.headers["x-ide-version-code"], "20261029")
-    assert.equal(req.headers["x-ide-version"], "3.4.17")
+    assert.equal(req.headers["x-ide-version-code"], "20261124")
+    assert.equal(req.headers["x-ide-version"], "3.4.38")
     assert.equal(req.headers.authorization, "Cloud-IDE-JWT tok")
     assert.equal(req.headers["x-device-id"], "d")
     assert.equal(req.headers["x-machine-id"], "m")
@@ -242,6 +242,56 @@ test("fetchModels 空表与 HTTP 错误都要抛（由调用方回落静态清�
     await empty.close()
     await bad.close()
   }
+})
+
+test("fetchModels：batch 为空时逐张问 get_detail_param，builder 表里的模型也能读到", async () => {
+  const asked = []
+  const fake = await startServer((req, res) => {
+    res.writeHead(200, { "Content-Type": "application/json" })
+    if (req.url.includes("batch_get_detail_param")) return res.end(JSON.stringify({ function_configs: [] }))
+    const body = JSON.parse(req.body || "{}")
+    asked.push(body.function)
+    const list = body.function === "builder" ? [{ config_name: "builder-only" }] : []
+    res.end(JSON.stringify({ config_info_list: list }))
+  })
+  try {
+    const site = { ...SITES["trae-cn"], hosts: { ...SITES["trae-cn"].hosts, api: fake.base } }
+    const list = await fetchModels(site, { access: "tok" })
+    assert.deepEqual(list.map((m) => m.id), ["builder-only"])
+    assert.deepEqual([...asked].sort(), [...FUNCTIONS].sort())
+  } finally {
+    await fake.close()
+  }
+})
+
+test("模型表只声明 extra_high 时，对外也报 max 档", async () => {
+  const fake = await startServer((_req, res) => {
+    res.writeHead(200, { "Content-Type": "application/json" })
+    res.end(
+      JSON.stringify({
+        function_configs: [
+          {
+            function: "chat_v3",
+            config_info_list: [
+              { config_name: "glm-x", reasoning_effort_config: { options: ["light", "high", "extra_high"] } },
+            ],
+          },
+        ],
+      }),
+    )
+  })
+  try {
+    const site = { ...SITES["trae-cn"], hosts: { ...SITES["trae-cn"].hosts, api: fake.base } }
+    const list = await fetchModels(site, { access: "tok" })
+    assert.equal(list[0].id, "glm-x")
+    assert.deepEqual(list[0].efforts, ["low", "high", "xhigh", "max"])
+  } finally {
+    await fake.close()
+  }
+})
+
+test("模型表包含 builder_v3 与 builder（放最后，同名模型由前面的表优先）", () => {
+  assert.deepEqual(FUNCTIONS.slice(-2), ["builder_v3", "builder"])
 })
 
 test("静态清单与静态 models 映射：不编上下文与思考档位", () => {

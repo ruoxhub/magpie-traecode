@@ -61,36 +61,74 @@ test("messages：content 字符串必须数组化，developer 降成 system", ()
   const msgs = [
     { role: "developer", content: "规则" },
     { role: "user", content: "hi" },
-    { role: "assistant", content: null },
+    { role: "assistant", content: null, tool_calls: [{ id: "a", function: { name: "f", arguments: "{}" } }] },
   ]
   normalizeMessages(msgs)
   assert.equal(msgs[0].role, "system")
   assert.deepEqual(msgs[0].content, [{ type: "text", text: "规则" }])
   assert.deepEqual(msgs[1].content, [{ type: "text", text: "hi" }])
-  // content 为 null 时保持原样：tool 结果与空 assistant 占位都靠它
+  // 带调用的 assistant 空 content 保持 null
   assert.equal(msgs[2].content, null)
 })
 
 test("assistant 的 tool_calls：function 改名 function_call，缺 name 的剔除", () => {
-  const m = {
-    role: "assistant",
-    tool_calls: [
-      { id: "a", function: { name: "read_file", arguments: "{}" } },
-      { id: "b", function: { name: "  ", arguments: "{}" } },
-      { id: "c", function_call: { name: "write_file", arguments: "{}" } },
-    ],
-  }
-  normalizeMessages([m])
-  assert.equal(m.tool_calls.length, 2)
-  assert.equal(m.tool_calls[0].function_call.name, "read_file")
-  assert.equal(m.tool_calls[0].function, undefined)
-  assert.equal(m.tool_calls[1].function_call.name, "write_file")
+  const msgs = [
+    {
+      role: "assistant",
+      tool_calls: [
+        { id: "a", function: { name: "read_file", arguments: "{}" } },
+        { id: "b", function: { name: "  ", arguments: "{}" } },
+        { id: "c", function_call: { name: "write_file", arguments: "{}" } },
+      ],
+    },
+  ]
+  normalizeMessages(msgs)
+  const calls = msgs[0].tool_calls
+  assert.equal(calls.length, 2)
+  assert.equal(calls[0].function_call.name, "read_file")
+  assert.equal(calls[0].function, undefined)
+  assert.equal(calls[1].function_call.name, "write_file")
 })
 
-test("全部 tool_calls 都没有 name 时整字段删掉（上游对缺 name 报 2001）", () => {
-  const m = { role: "assistant", tool_calls: [{ id: "a", function: { arguments: "{}" } }] }
-  normalizeMessages([m])
-  assert.equal("tool_calls" in m, false)
+test("assistant 的 tool_calls 都没有 name 时整条丢弃（上游对缺 name 报 2001）", () => {
+  const msgs = [{ role: "assistant", tool_calls: [{ id: "a", function: { arguments: "{}" } }] }]
+  normalizeMessages(msgs)
+  assert.equal(msgs.length, 0)
+})
+
+test("messages：没有 tools 时历史调用写成 <tool_call> 文本，孤立的 tool 结果降成 user", () => {
+  const msgs = [
+    { role: "assistant", content: "先看文件", tool_calls: [{ id: "a", function: { name: "read_file", arguments: "{\"p\":1}" } }] },
+    { role: "tool", tool_call_id: "a", content: "内容" },
+  ]
+  normalizeMessages(msgs, { native: false })
+  assert.match(msgs[0].content[0].text, /<tool_call>\{"name":"read_file","arguments":\{"p":1\}\}<\/tool_call>/)
+  assert.equal(msgs[1].role, "user")
+  assert.match(msgs[1].content[0].text, /^Result of read_file \(call a\):\n内容$/)
+})
+
+test("messages：空 tool 结果补占位，非视觉模型把图片写成文字占位", () => {
+  const msgs = [
+    { role: "user", content: [{ type: "text", text: "看图" }, { type: "image_url", image_url: { url: "http://x/a.png" } }] },
+    { role: "assistant", tool_calls: [{ id: "a", function: { name: "f", arguments: "{}" } }] },
+    { role: "tool", tool_call_id: "a", content: "" },
+  ]
+  normalizeMessages(msgs, { sees: false })
+  assert.equal(msgs[0].content[0].text, "看图\n[an image, which this model can't see]")
+  assert.equal(msgs[2].content[0].text, "(no output)")
+})
+
+test("prepareBody：Kimi 工具参数按 Moonshot 方言补 type", () => {
+  const out = prepareBody(
+    {
+      model: "kimi-k3",
+      messages: [],
+      tools: [{ type: "function", function: { name: "pick", parameters: { type: "object", properties: { mode: { enum: ["a", "b"] } } } } }],
+    },
+    { id: "kimi-k3", name: "Kimi K3" },
+  )
+  const schema = JSON.parse(out.tools[0].function.parameters)
+  assert.equal(schema.properties.mode.type, "string")
 })
 
 test("tools：parameters 必须序列化成 JSON 字符串（传对象上游 4001）", () => {
