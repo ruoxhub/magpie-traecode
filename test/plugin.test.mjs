@@ -807,3 +807,68 @@ test("function 回退成功后记住那张表：下一次直接用它，不再�
     await fake.close()
   }
 })
+
+test("Trae CN 旧设备号被 4011 拒：用派生的 15/64 设备重试并记住", async () => {
+  const seen = []
+  const fake = await startServer((req, res) => {
+    seen.push({ deviceId: req.headers["x-device-id"], machineId: req.headers["x-machine-id"] })
+    if (seen.length === 1) {
+      res.writeHead(200, { "Content-Type": "application/json" })
+      res.end(
+        JSON.stringify({
+          code: 4011,
+          message: "We're sorry, your requests have exceeded the rate limit. Please wait and try again later.",
+        }),
+      )
+      return
+    }
+    res.writeHead(200, { "Content-Type": "text/event-stream" })
+    res.end(fakeChatStream())
+  })
+  try {
+    const auth = goodAuth({ deviceId: "1234567890123456", machineId: "a".repeat(32) })
+    const { loader } = await loaderFor(siteAt({ api: fake.base }), auth)
+    const call = () =>
+      loader.fetch("https://x/chat/completions", {
+        method: "POST",
+        body: JSON.stringify({ model: "glm-5.2", stream: false, messages: [{ role: "user", content: "hi" }] }),
+      })
+    const res = await call()
+    assert.equal(res.status, 200)
+    const body = JSON.parse(await readText(res))
+    assert.equal(body.choices[0].message.content, "你好")
+    assert.equal(seen.length, 2)
+    assert.equal(seen[0].deviceId, "1234567890123456")
+    assert.match(seen[1].deviceId, /^\d{15}$/)
+    assert.match(seen[1].machineId, /^[0-9a-f]{64}$/)
+
+    // 成功过的派生设备会被记住：下一次直接用它，不再先撞 4011
+    await readText(await call())
+    assert.equal(seen.length, 3)
+    assert.equal(seen[2].deviceId, seen[1].deviceId)
+    assert.equal(seen[2].machineId, seen[1].machineId)
+  } finally {
+    await fake.close()
+  }
+})
+
+test("Trae CN 4011 仍被拒：给客户端 429 rate_limit_error，不是 502", async () => {
+  const fake = await startServer((_req, res) => {
+    res.writeHead(200, { "Content-Type": "application/json" })
+    res.end(JSON.stringify({ code: 4011, message: "exceeded the rate limit" }))
+  })
+  try {
+    const auth = goodAuth({ deviceId: "1234567890123456", machineId: "a".repeat(32) })
+    const { loader } = await loaderFor(siteAt({ api: fake.base }), auth)
+    const res = await loader.fetch("https://x/chat/completions", {
+      method: "POST",
+      body: JSON.stringify({ model: "glm-5.2", stream: false, messages: [{ role: "user", content: "hi" }] }),
+    })
+    assert.equal(res.status, 429)
+    const body = JSON.parse(await readText(res))
+    assert.equal(body.error.type, "rate_limit_error")
+    assert.match(body.error.message, /exceeded the rate limit/)
+  } finally {
+    await fake.close()
+  }
+})

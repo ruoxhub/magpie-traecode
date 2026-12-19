@@ -1,6 +1,6 @@
 {
   "name": "magpie-traecode",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "description": "Trae (ByteDance AI IDE) provider for Magpie: Trae CN (trae.cn) and Trae Global (trae.ai), with Trae's own browser sign-in, the SOLO llm_utils_chat endpoint with its AES-GCM encrypted body, device-bound token renewal, multi-function model lists, tool calls written as text, daily check-in, credits and enterprise seats",
   "type": "module",
   "main": "./opencode.mjs",

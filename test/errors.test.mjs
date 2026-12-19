@@ -23,12 +23,16 @@ test("令牌失效：1001（CN）与 20101（仅 Global）都给 401 + expired",
   assert.equal(classify(CN, { status: 200, code: "20101" }).status, 502)
 })
 
-test("额度类：4008 / 1005（CN）、4011（Global）→ 429 rate_limit_error", () => {
-  for (const code of ["4008", "1005"]) {
+test("额度类：4008 / 1005 / 4011（两个站点）→ 429 rate_limit_error", () => {
+  for (const code of ["4008", "1005", "4011"]) {
     const r = classify(CN, { status: 200, code, message: "额度不足" })
     assert.equal(r.status, 429)
     assert.equal(r.type, "rate_limit_error")
   }
+  const limited = classify(CN, { status: 200, code: "4011", message: "exceeded the rate limit" })
+  assert.equal(limited.status, 429)
+  assert.equal(limited.type, "rate_limit_error")
+  assert.match(limited.message, /exceeded the rate limit/)
   assert.equal(classify(GLOBAL, { status: 200, code: "4011" }).status, 429)
   assert.equal(classify(CN, { status: 429 }).status, 429)
 })

@@ -12,11 +12,13 @@ import { join } from "node:path"
 
 import {
   boundExchange,
+  chatDevice,
   clientDecode,
   clientDevice,
   clientProfiles,
   clientStoragePaths,
   deviceInfoOf,
+  newDeviceIDs,
   newDeviceKey,
   ownClient,
   proofOf,
@@ -263,6 +265,32 @@ test("ugProfileFor：没有客户端时用账号自己的 15 位号，其余从 
   } finally {
     ownClient.paths = saved
   }
+})
+
+test("newDeviceIDs：Trae CN 是 15 位数字 + 64 hex，Global 是 19 位数字 + 32 hex", () => {
+  const cn = newDeviceIDs(SITES["trae-cn"])
+  assert.match(cn.deviceId, /^\d{15}$/)
+  assert.match(cn.machineId, /^[0-9a-f]{64}$/)
+  const gl = newDeviceIDs(SITES["trae-global"])
+  assert.match(gl.deviceId, /^\d{19}$/)
+  assert.match(gl.machineId, /^[0-9a-f]{32}$/)
+})
+
+test("chatDevice：CN 旧/异常设备派生稳定的 15/64 设备，Global 不动原账号", () => {
+  const old = { uid: "u-1", deviceId: "1234567890123456", machineId: "a".repeat(32) }
+  const derived = chatDevice(old, SITES["trae-cn"])
+  assert.match(derived.deviceId, /^\d{15}$/)
+  assert.match(derived.machineId, /^[0-9a-f]{64}$/)
+  assert.deepEqual(chatDevice(old, SITES["trae-cn"]), derived, "同一账号每次派生结果一样")
+  assert.equal(old.deviceId, "1234567890123456", "不改存起来的旧登录")
+  assert.equal(chatDevice(old, SITES["trae-global"]), old)
+
+  const hex = { uid: "u-2", deviceId: "b".repeat(32), machineId: "c".repeat(32) }
+  assert.match(chatDevice(hex, SITES["trae-cn"]).deviceId, /^\d{15}$/)
+  assert.match(chatDevice(hex, SITES["trae-cn"]).machineId, /^[0-9a-f]{64}$/)
+
+  const ok = { uid: "u-3", deviceId: "123456789012345", machineId: "d".repeat(64) }
+  assert.equal(chatDevice(ok, SITES["trae-cn"]), ok)
 })
 
 test("thisMachine：Windows 报 Windows 版本，其他平台报内核版本", () => {

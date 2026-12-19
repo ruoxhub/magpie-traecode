@@ -118,8 +118,8 @@ test("startSignIn：授权地址带齐 IDE 的参数，回调落在本机临时�
   assert.equal(q.get("auth_from"), "solo")
   assert.equal(q.get("login_channel"), "native_ide")
   assert.equal(q.get("x_app_version"), "3.4.38")
-  assert.match(q.get("machine_id"), /^[0-9a-f]{32}$/)
-  assert.match(q.get("device_id"), /^[0-9a-f]{32}$/)
+  assert.match(q.get("machine_id"), /^[0-9a-f]{64}$/)
+  assert.match(q.get("device_id"), /^\d{15}$/)
   const callback = new URL(q.get("auth_callback_url"))
   assert.equal(callback.hostname, "127.0.0.1")
   assert.equal(callback.pathname, "/authorize")
@@ -155,6 +155,8 @@ test("startSignIn：浏览器回调把令牌读成一份 magpie 账号（含设�
   assert.equal(auth.accountId, "阿九")
   assert.equal(auth.machineId, q.get("machine_id"))
   assert.equal(auth.deviceId, q.get("device_id"))
+  assert.match(auth.deviceId, /^\d{15}$/, "Trae CN 登录设备号是 15 位数字")
+  assert.match(auth.machineId, /^[0-9a-f]{64}$/, "Trae CN 机器码是 64 位 hex")
 })
 
 test("startSignIn：回调没带令牌要说清楚，不能静默成功", async () => {
